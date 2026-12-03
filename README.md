@@ -1,3 +1,6 @@
+# XRAY
+cargo
+
 # Meta-XRay
 
 Research-oriented X-ray cargo inspection application with a retro-futuristic frontend and FastAPI backend.
