@@ -13,6 +13,39 @@ const nav = [
   ['/history', 'Scan History', History], ['/settings', 'Settings', Settings],
 ] as const
 
+type AnalyticsPayload = {
+  precision: number | null
+  recall: number | null
+  f1: number | null
+  map50: number | null
+  map50_95: number | null
+  auroc: number | null
+  oscr: number | null
+  inference_ms: number | null
+  inference_sample_count: number
+  training_run: { id: number; architecture: string; status: string; epochs: number } | null
+}
+
+type RecentScan = {
+  id: number
+  filename: string
+  status: string
+  detection_count: number
+  unknown_count: number
+  inference_ms: number | null
+  created_at: string
+}
+
+function formatScanTime(value: string) {
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`
+  return new Date(timestamp).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
 function App() {
   return <BrowserRouter><div className="app-shell">
     <aside className="sidebar">
@@ -47,22 +80,29 @@ function PageTitle({eyebrow,title,action}:{eyebrow:string,title:string,action?:s
 }
 function Dashboard() {
   const [data,setData]=useState<any>(null); const [error,setError]=useState('')
+  const [modelPath,setModelPath]=useState<string|null>(null); const [modelStatusError,setModelStatusError]=useState(false)
+  const [recentScans,setRecentScans]=useState<RecentScan[]|null>(null); const [scanHistoryError,setScanHistoryError]=useState(false)
   useEffect(()=>{axios.get(`${API}/api/analytics/overview`).then(r=>setData(r.data)).catch(()=>setError('Backend unavailable'))},[])
-  const stats=data?[['IMAGES PROCESSED',data.images_processed,'cyan'],['OBJECTS DETECTED',data.detected_objects,'green'],['KNOWN DETECTIONS',data.known_detections,'green'],['NOVEL CLASSES',data.novel_classes,'amber'],['UNKNOWN ALERTS',data.unknown_detections,'red']]:[]
+  useEffect(()=>{axios.get<{model:string}>(`${API}/api/system/status`).then(r=>setModelPath(r.data.model==='NOT LOADED'?'':r.data.model)).catch(()=>setModelStatusError(true))},[])
+  useEffect(()=>{axios.get<RecentScan[]>(`${API}/api/scanner/history`).then(r=>setRecentScans(r.data.slice(0,4))).catch(()=>setScanHistoryError(true))},[])
+  const stats=data?[['IMAGES PROCESSED',data.images_processed,'cyan'],['OBJECTS DETECTED',data.detected_objects,'green'],['KNOWN DETECTIONS',data.known_detections,'green'],['NOVEL CLASSES',data.novel_classes??'N/A','amber'],['UNKNOWN ALERTS',data.unknown_alerts_available?data.unknown_detections:'N/A','red']]:[]
+  const modelLoaded=Boolean(modelPath)
+  const modelName=modelPath?.split(/[\\/]/).pop()||''
+  const modelState=modelPath===null?(modelStatusError?'UNAVAILABLE':'CHECKING'):modelLoaded?'LOADED':'NOT LOADED'
   return <div className="content"><PageTitle eyebrow="STATION OVERVIEW" title="CARGO INSPECTION CONTROL"/>
     {error&&<div className="alert">! {error}</div>}
-    <div className="stats-grid">{stats.map(([label,value,tone])=>{const text=String(value).padStart(3,'0');return <div className="stat" key={label as string}><span>{label}</span><strong className={tone as string}>{text}</strong><small>REAL-TIME DB</small></div>})}{!data&&[1,2,3,4,5].map(i=><div className="stat skeleton" key={i}/>)}</div>
+    <div className="stats-grid">{stats.map(([label,value,tone])=>{const unavailable=value==='N/A';const text=unavailable?value:String(value).padStart(3,'0');const note=label==='UNKNOWN ALERTS'?'LOW-CONFIDENCE BASELINE':unavailable?'OPEN-SET NOT IMPLEMENTED':'REAL-TIME DB';return <div className="stat" key={label as string}><span>{label}</span><strong className={`${tone as string}${unavailable?' stat-unavailable':''}`}>{text}</strong><small>{note}</small></div>})}{!data&&[1,2,3,4,5].map(i=><div className="stat skeleton" key={i}/>)}</div>
     <div className="dashboard-grid">
       <section className="panel"><div className="panel-head"><b>LIVE SCAN ACTIVITY</b><span>NO ACTIVE FEED</span></div><div className="radar-empty"><div className="radar"/><p>AWAITING IMAGE INPUT</p></div></section>
-      <section className="panel"><div className="panel-head"><b>MODEL STATUS</b><span>STATE</span></div><div className="status-block"><div className="status-ring"><Cpu size={26}/></div><div><span>ACTIVE MODEL</span><b>NOT LOADED</b></div></div></section>
+      <section className="panel"><div className="panel-head"><b>MODEL STATUS</b><span className={`model-state${modelLoaded?' loaded':''}${modelStatusError?' unavailable':''}`}>{modelState}</span></div><div className="status-block"><div className={`status-ring${modelLoaded?' loaded':''}`}><Cpu size={26}/></div><div><span>{modelLoaded?'ACTIVE MODEL':'MODEL STATUS'}</span><b className={modelLoaded?'model-loaded':''} title={modelPath||undefined}>{modelLoaded?modelName:modelStatusError?'UNAVAILABLE':modelPath===null?'CHECKING...':'NOT LOADED'}</b>{modelLoaded&&<small className="model-path" title={modelPath||undefined}>{modelPath}</small>}</div></div></section>
       <section className="panel"><div className="panel-head"><b>DATASET STATUS</b><span>REGISTRY</span></div><div className="empty-state">{data?.dataset_count?`${data.dataset_count} DATASET(S)`:'NO DATASETS IMPORTED'}</div></section>
-      <section className="panel"><div className="panel-head"><b>RECENT ACTIVITY</b><span>SCAN LOG</span></div><div className="empty-state">No scan activity recorded</div></section>
+      <section className="panel activity-panel"><div className="panel-head"><b>RECENT ACTIVITY</b><NavLink className="activity-history-link" to="/history">VIEW ALL</NavLink></div>{recentScans===null?<div className="empty-state">{scanHistoryError?'Scan history is unavailable.':'Loading recent scans...'}</div>:recentScans.length>0?<div className="activity-list">{recentScans.map(scan=>{const knownCount=Math.max(0,scan.detection_count-scan.unknown_count);const hasAlerts=scan.status==='INFERENCE COMPLETE'&&scan.unknown_count>0;return <div className="activity-row" key={scan.id}><div className={`activity-icon${hasAlerts?' has-alerts':''}`}>{hasAlerts?<ShieldAlert size={16}/>:<Radar size={16}/>}</div><div className="activity-details"><b title={scan.filename}>{scan.filename}</b><small>{formatScanTime(scan.created_at)} · {knownCount} known · {scan.unknown_count} potential unknown · {scan.inference_ms===null?'TIME N/A':`${scan.inference_ms.toFixed(0)} ms`}</small></div><span className={`activity-badge${hasAlerts?' has-alerts':''}${scan.status!=='INFERENCE COMPLETE'?' failed':''}`}>{scan.status==='INFERENCE COMPLETE'?`${scan.unknown_count} POTENTIAL UNKNOWN`:scan.status}</span></div>})}</div>:<div className="empty-state">No scan activity recorded</div>}</section>
     </div></div>
 }
 function Scanner() {
-  const [preview,setPreview]=useState(''); const [file,setFile]=useState<File|null>(null); const [result,setResult]=useState<any>(null); const [busy,setBusy]=useState(false)
+  const [preview,setPreview]=useState(''); const [file,setFile]=useState<File|null>(null); const [result,setResult]=useState<any>(null); const [busy,setBusy]=useState(false); const [imageSize,setImageSize]=useState({width:0,height:0})
   const [models,setModels]=useState<any[]>([]); const [selectedCheckpoint,setSelectedCheckpoint]=useState(''); const [loadedModel,setLoadedModel]=useState(''); const [modelMessage,setModelMessage]=useState(''); const [loadingModel,setLoadingModel]=useState(false)
-  const select=(f?:File)=>{if(!f)return;setFile(f);setPreview(URL.createObjectURL(f));setResult(null)}
+  const select=(f?:File)=>{if(!f)return;setFile(f);setPreview(URL.createObjectURL(f));setImageSize({width:0,height:0});setResult(null)}
   useEffect(()=>{
     axios.get(`${API}/api/models`).then(r=>setModels(r.data)).catch(()=>setModels([]))
     axios.get(`${API}/api/system/status`).then(r=>setLoadedModel(r.data.model==='NOT LOADED'?'':r.data.model)).catch(()=>{})
@@ -75,9 +115,9 @@ function Scanner() {
   ])
   return <div className="content"><PageTitle eyebrow="DETECTION CONSOLE" title="X-RAY SCANNER"/><div className="scanner-grid">
     <section className="panel viewport"><div className="panel-head"><b>IMAGE VIEWPORT</b><span>{file?'SOURCE LOADED':'NO SOURCE'}</span></div>
-      <label className="dropzone" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();select(e.dataTransfer.files[0])}}>{preview?<><img src={preview} alt="X-ray preview"/>{busy&&<div className="scan-beam"/>}</>:<><UploadCloud/><b>DROP X-RAY IMAGE</b><small>PNG / JPG / JPEG • MAX 20 MB</small></>}<input type="file" accept=".png,.jpg,.jpeg" onChange={e=>select(e.target.files?.[0])}/></label>
+      <label className="dropzone" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();select(e.dataTransfer.files[0])}}>{preview?<><img src={preview} alt="X-ray preview" onLoad={e=>setImageSize({width:e.currentTarget.naturalWidth,height:e.currentTarget.naturalHeight})}/>{result?.detections?.length>0&&imageSize.width>0&&<svg className="detection-overlay" viewBox={`0 0 ${imageSize.width} ${imageSize.height}`} preserveAspectRatio="xMidYMid meet" aria-hidden="true">{result.detections.map((d:any,i:number)=>{const [x1,y1,x2,y2]=d.box;return <g key={i}><rect x={x1} y={y1} width={x2-x1} height={y2-y1}/><text x={x1} y={Math.max(14,y1-5)}>{`CLASS ${d.label} ${(d.confidence*100).toFixed(0)}%`}</text></g>})}</svg>}{busy&&<div className="scan-beam"/>}</>:<><UploadCloud/><b>DROP X-RAY IMAGE</b><small>PNG / JPG / JPEG • MAX 20 MB</small></>}<input type="file" accept=".png,.jpg,.jpeg" onChange={e=>select(e.target.files?.[0])}/></label>
       <button className="primary scan-button" disabled={!file||busy} onClick={run}>{busy?'PROCESSING...':'RUN INFERENCE'}</button></section>
-    <section className="panel detection-panel"><div className="panel-head"><b>DETECTION DATA</b><span>OUTPUT</span></div><div className="form-grid scanner-model-picker"><label>TRAINED CHECKPOINT<select value={selectedCheckpoint} onChange={e=>setSelectedCheckpoint(e.target.value)}><option value="">Select a completed model</option>{modelOptions.map(option=><option value={option.value} key={option.value}>{option.label}</option>)}</select><small className="field-help">{loadedModel?`Loaded: ${loadedModel.split(/[\\/]/).pop()}`:'No model loaded; inference will not run until a checkpoint is selected.'}</small></label></div><button className="secondary scanner-model-button" disabled={!selectedCheckpoint||loadingModel} onClick={loadModel}>{loadingModel?'LOADING MODEL...':'LOAD SELECTED MODEL'}</button>{modelMessage&&<div className="notice">{modelMessage}</div>}<div className={`model-banner ${result?.status==='MODEL NOT LOADED'?'amber':''}`}>{result?.status||'AWAITING SCAN'}</div>{result?<div className="empty-state">{result.message||'No detections returned'}</div>:<div className="empty-state">Upload an image to begin</div>}{result?.inference_ms!=null&&<div className="metric-row"><span>INFERENCE TIME</span><b>{result.inference_ms.toFixed(1)} ms</b></div>}</section>
+    <section className="panel detection-panel"><div className="panel-head"><b>DETECTION DATA</b><span>OUTPUT</span></div><div className="form-grid scanner-model-picker"><label>TRAINED CHECKPOINT<select value={selectedCheckpoint} onChange={e=>setSelectedCheckpoint(e.target.value)}><option value="">Select a completed model</option>{modelOptions.map(option=><option value={option.value} key={option.value}>{option.label}</option>)}</select><small className="field-help">{loadedModel?`Loaded: ${loadedModel.split(/[\\/]/).pop()}`:'No model loaded; inference will not run until a checkpoint is selected.'}</small></label></div><button className="secondary scanner-model-button" disabled={!selectedCheckpoint||loadingModel} onClick={loadModel}>{loadingModel?'LOADING MODEL...':'LOAD SELECTED MODEL'}</button>{modelMessage&&<div className="notice">{modelMessage}</div>}<div className={`model-banner ${result?.status==='MODEL NOT LOADED'?'amber':''}`}>{result?.status||'AWAITING SCAN'}</div>{result?.detections?.length>0?<><div className="detection-list">{result.detections.map((d:any,i:number)=><div className="detection-item" key={i}><div><b>CLASS {d.label}</b><small>{d.category} OBJECT</small></div><strong>{(d.confidence*100).toFixed(1)}%</strong></div>)}</div><div className="empty-state detection-note">Class numbers reflect the labels in the dataset configuration.</div></>:result?<div className="empty-state">{result.message||'No detections returned'}</div>:<div className="empty-state">Upload an image to begin</div>}{result?.inference_ms!=null&&<div className="metric-row"><span>INFERENCE TIME</span><b>{result.inference_ms.toFixed(1)} ms</b></div>}</section>
   </div></div>
 }
 function Datasets() {
@@ -133,11 +173,12 @@ function FewShot() {
 }
 
 function OpenSet() {
-  const [threshold,setThreshold]=useState(.5);const [message,setMessage]=useState('')
-  const calibrate=async()=>{const r=await axios.post(`${API}/api/open-set/calibrate`,null,{params:{threshold}});setMessage(r.data.warning)}
-  return <div className="content"><PageTitle eyebrow="NOVELTY DETECTION" title="OPEN-SET RECOGNITION"/><div className="module-grid">
-    <section className="panel"><div className="panel-head"><b>REJECTION THRESHOLD</b><span>CALIBRATION</span></div><div className="threshold-panel"><div className="threshold-value">{threshold.toFixed(2)}</div><input className="range" type="range" min="0" max="1" step=".01" value={threshold} onChange={e=>setThreshold(Number(e.target.value))}/><button className="primary" onClick={calibrate}>SAVE THRESHOLD</button>{message&&<div className="notice">{message}</div>}</div></section>
-    <section className="panel"><div className="panel-head"><b>EVALUATION STATUS</b><span>UNAVAILABLE</span></div><div className="empty-state"><b>No calibrated open-set model</b><br/>Calibration requires separate known and unknown validation data.</div></section>
+  const [threshold,setThreshold]=useState(.25);const [message,setMessage]=useState('')
+  useEffect(()=>{axios.get(`${API}/api/settings`).then(r=>{const saved=Number(r.data.unknown_confidence_threshold);if(Number.isFinite(saved))setThreshold(saved)}).catch(()=>setMessage('Could not load the saved confidence threshold.'))},[])
+  const calibrate=async()=>{try{const r=await axios.post(`${API}/api/open-set/calibrate`,null,{params:{threshold}});setMessage(r.data.warning)}catch(e:any){setMessage(e.response?.data?.detail||'Unable to save confidence threshold')}}
+  return <div className="content"><PageTitle eyebrow="CONFIDENCE-BASED SCREENING" title="POTENTIAL UNKNOWN ALERTS"/><div className="module-grid">
+    <section className="panel"><div className="panel-head"><b>LOW-CONFIDENCE ALERT THRESHOLD</b><span>BASELINE</span></div><div className="threshold-panel"><div className="threshold-value">{threshold.toFixed(2)}</div><input className="range" type="range" min=".05" max="1" step=".01" value={threshold} onChange={e=>setThreshold(Number(e.target.value))}/><p className="field-help">Detections from 0.05 confidence up to this threshold are flagged as potential unknowns. This is a heuristic, not a calibrated novel-object detector.</p><button className="primary" onClick={calibrate}>SAVE THRESHOLD</button>{message&&<div className="notice">{message}</div>}</div></section>
+    <section className="panel"><div className="panel-head"><b>DETECTION METHOD</b><span>ACTIVE</span></div><div className="empty-state"><b>Confidence-threshold baseline</b><br/>Predictions below the saved threshold trigger potential-unknown alerts. An unseen object can still receive high confidence and be labeled as a known class.</div></section>
   </div></div>
 }
 
@@ -153,9 +194,33 @@ function Experiments() {
 }
 
 function Analytics() {
-  const [metrics,setMetrics]=useState<any>(null);useEffect(()=>{axios.get(`${API}/api/analytics/metrics`).then(r=>setMetrics(r.data)).catch(()=>setMetrics(null))},[])
-  const items=metrics?[['Precision',metrics.precision],['Recall',metrics.recall],['F1-score',metrics.f1],['mAP@50',metrics.map50],['mAP@50:95',metrics.map50_95],['AUROC',metrics.auroc],['OSCR',metrics.oscr],['Inference ms',metrics.inference_ms]]:[]
-  return <div className="content"><PageTitle eyebrow="MEASUREMENTS" title="PERFORMANCE ANALYTICS"/><div className="stats-grid">{items.map(([k,v])=><div className="stat" key={k as string}><span>{k}</span><strong>{v==null?'N/A':String(v)}</strong><small>NO MEASUREMENT</small></div>)}</div><section className="panel"><div className="panel-head"><b>METRIC VISUALIZATION</b><span>UNAVAILABLE</span></div><div className="empty-state">Charts populate only after completed experiments produce real metrics.</div></section></div>
+  const [metrics,setMetrics]=useState<AnalyticsPayload|null>(null);const [error,setError]=useState('')
+  useEffect(()=>{axios.get<AnalyticsPayload>(`${API}/api/analytics/metrics`).then(r=>setMetrics(r.data)).catch(()=>setError('Unable to load analytics. Check that the backend is available.'))},[])
+  const run=metrics?.training_run
+  const validationNote=run?`VALIDATION · RUN #${run.id}`:'NO VALIDATION RUN'
+  const items=[
+    {label:'Precision',value:metrics?.precision??null,note:validationNote,tone:'cyan',kind:'percent'},
+    {label:'Recall',value:metrics?.recall??null,note:validationNote,tone:'green',kind:'percent'},
+    {label:'F1-score',value:metrics?.f1??null,note:'DERIVED FROM PRECISION & RECALL',tone:'green',kind:'percent'},
+    {label:'mAP@50',value:metrics?.map50??null,note:validationNote,tone:'cyan',kind:'percent'},
+    {label:'mAP@50:95',value:metrics?.map50_95??null,note:validationNote,tone:'green',kind:'percent'},
+    {label:'AUROC',value:metrics?.auroc??null,note:'OPEN-SET EVALUATION NEEDED',tone:'amber',kind:'percent'},
+    {label:'OSCR',value:metrics?.oscr??null,note:'OPEN-SET EVALUATION NEEDED',tone:'amber',kind:'percent'},
+    {label:'Median inference',value:metrics?.inference_ms??null,note:metrics?.inference_sample_count?`MEDIAN OF ${metrics.inference_sample_count} SCANS`:'NO COMPLETED SCANS',tone:'cyan',kind:'milliseconds'},
+  ] as const
+  const barCandidates=metrics?[
+    {label:'Precision',value:metrics.precision},
+    {label:'Recall',value:metrics.recall},
+    {label:'mAP@50',value:metrics.map50},
+    {label:'mAP@50:95',value:metrics.map50_95},
+  ]:[]
+  const bars=barCandidates.filter((item):item is {label:string;value:number}=>item.value!==null)
+  const format=(value:number|null,kind:'percent'|'milliseconds')=>value===null?'NOT MEASURED':kind==='percent'?`${(value*100).toFixed(1)}%`:`${value.toFixed(1)} ms`
+  return <div className="content"><PageTitle eyebrow="MEASUREMENTS" title="PERFORMANCE ANALYTICS"/>
+    {error&&<div className="alert">{error}</div>}
+    <div className="stats-grid">{metrics?items.map(item=>{const unavailable=item.value===null;return <div className="stat" key={item.label}><span>{item.label}</span><strong className={`${item.tone}${unavailable?' stat-unavailable':''}`}>{format(item.value,item.kind)}</strong><small>{item.note}</small></div>}):error?<div className="empty-state analytics-grid-message">Analytics values are unavailable.</div>:Array.from({length:8},(_,index)=><div className="stat skeleton" key={index}/>)}</div>
+    <section className="panel"><div className="panel-head"><b>VALIDATION PERFORMANCE</b><span>{run?`RUN #${run.id} · ${run.architecture}`:'NO VALIDATION RUN'}</span></div>{!metrics?<div className="empty-state">{error?'Analytics data could not be loaded.':'Loading saved model and scan metrics…'}</div>:bars.length>0?<div className="analytics-panel-body"><div className="analytics-run-summary"><b>{run?.architecture} · Run #{run?.id}</b><span>{run?.epochs} configured epoch{run?.epochs===1?'':'s'}</span></div><div className="analytics-bars">{bars.map(({label,value})=><div className="analytics-bar-row" key={label}><span>{label}</span><div className="analytics-bar-track"><div style={{width:`${Math.max(0,Math.min(1,value))*100}%`}}/></div><b>{format(value,'percent')}</b></div>)}</div><p className="analytics-note">Precision, recall, and mAP are validation results from this training run. AUROC and OSCR need labeled unknown-object test data, so they are not estimated.</p></div>:<div className="empty-state">Complete a training run with validation data to populate these metrics.</div>}</section>
+  </div>
 }
 
 function HistoryPage() {

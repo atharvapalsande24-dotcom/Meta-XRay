@@ -21,6 +21,8 @@ from .services.training import (
     yolo_class_distribution,
     write_training_data_yaml,
 )
+from .services.open_set import classify_confidence
+from .services.analytics import median_inference_ms, validation_metrics
 
 Base.metadata.create_all(bind=engine)
 if "metrics_json" not in {column["name"] for column in inspect(engine).get_columns("training_runs")}:
@@ -106,6 +108,24 @@ _loaded_model_path = None
 _training_lock = threading.Lock()
 _training_cancel = threading.Event()
 _active_training_id: int | None = None
+UNKNOWN_CONFIDENCE_SETTING = "unknown_confidence_threshold"
+DEFAULT_UNKNOWN_CONFIDENCE_THRESHOLD = 0.25
+MIN_UNKNOWN_PROPOSAL_CONFIDENCE = 0.05
+
+
+def _unknown_confidence_threshold(db: Session) -> float:
+    setting = db.query(SystemConfiguration).filter(
+        SystemConfiguration.key == UNKNOWN_CONFIDENCE_SETTING
+    ).first()
+    if not setting:
+        return DEFAULT_UNKNOWN_CONFIDENCE_THRESHOLD
+    try:
+        threshold = float(setting.value)
+    except ValueError as exc:
+        raise HTTPException(500, "Stored unknown confidence threshold is invalid.") from exc
+    if not MIN_UNKNOWN_PROPOSAL_CONFIDENCE <= threshold <= 1:
+        raise HTTPException(500, "Stored unknown confidence threshold must be between 0.05 and 1.")
+    return threshold
 
 @app.get("/api/health")
 def health():
@@ -271,6 +291,9 @@ async def predict(file: UploadFile = File(...), db: Session = Depends(get_db)):
         raise HTTPException(413, "Image exceeds 20 MB")
     started = time.perf_counter()
     detections = []
+    known_count = 0
+    unknown_count = 0
+    threshold = _unknown_confidence_threshold(db)
     status = "MODEL NOT LOADED"
     message = "Load a trained checkpoint before running inference."
     if _loaded_model is not None:
@@ -281,28 +304,42 @@ async def predict(file: UploadFile = File(...), db: Session = Depends(get_db)):
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(content)
                 tmp_path = tmp.name
-            results = _loaded_model.predict(tmp_path, conf=.25, verbose=False)
+            results = _loaded_model.predict(
+                tmp_path, conf=MIN_UNKNOWN_PROPOSAL_CONFIDENCE, verbose=False
+            )
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
             status = "INFERENCE COMPLETE"
-            message = "Real detections returned by the loaded checkpoint."
             for result in results:
                 names = result.names
                 for box in result.boxes:
                     cls_id = int(box.cls[0].item())
+                    confidence = float(box.conf[0].item())
+                    category = classify_confidence(confidence, threshold)
                     detections.append({
                         "label": names.get(cls_id, str(cls_id)),
-                        "confidence": float(box.conf[0].item()),
-                        "category": "KNOWN",
+                        "confidence": confidence,
+                        "category": category,
                         "box": [float(v) for v in box.xyxy[0].tolist()],
                     })
+            known_count = sum(d["category"] == "KNOWN" for d in detections)
+            unknown_count = len(detections) - known_count
+            message = (
+                f"{known_count} known detection(s); {unknown_count} potential unknown alert(s) "
+                f"below confidence {threshold:.2f}."
+                if detections
+                else (
+                    f"No detections met the {MIN_UNKNOWN_PROPOSAL_CONFIDENCE:.2f} "
+                    f"proposal floor. Alert threshold: {threshold:.2f}."
+                )
+            )
         except Exception as exc:
             status = "INFERENCE FAILED"
             message = f"Checkpoint inference failed: {exc}"
     row = Scan(filename=file.filename, status=status, detection_count=len(detections),
-               unknown_count=0, model_name=_loaded_model_path,
+               unknown_count=unknown_count, model_name=_loaded_model_path,
                inference_ms=(time.perf_counter() - started) * 1000,
                detections_json=json.dumps(detections))
     db.add(row)
@@ -338,9 +375,11 @@ def analytics_overview(db: Session = Depends(get_db)):
     return {
         "images_processed": len(scans),
         "detected_objects": sum(s.detection_count for s in scans),
-        "known_detections": 0,
-        "novel_classes": 0,
+        "known_detections": sum(max(0, s.detection_count - s.unknown_count) for s in scans),
+        "novel_classes": None,
         "unknown_detections": sum(s.unknown_count for s in scans),
+        "unknown_alerts_available": True,
+        "unknown_alert_mode": "confidence-baseline",
         "model_accuracy": None,
         "model_status": "NOT LOADED",
         "dataset_count": len(datasets),
@@ -610,12 +649,23 @@ def training_status(run_id: int | None = None, db: Session = Depends(get_db)):
 
 @app.post("/api/models/train/stop")
 def stop_training(db: Session = Depends(get_db)):
+    global _active_training_id
     with _training_lock:
         if _active_training_id is None:
+            stale_run = db.query(TrainingRun).filter(
+                TrainingRun.status.in_(["queued", "running", "stopping"])
+            ).order_by(TrainingRun.created_at.desc()).first()
+            if stale_run:
+                stale_run.status = "stopped"
+                stale_run.logs = f"{stale_run.logs}Training stop requested.\n"
+                db.commit()
+                return {"status": "stopped", "id": stale_run.id}
             return {"status": "idle", "message": "No active training run."}
         _training_cancel.set()
-        _update_training(_active_training_id, status="stopping")
-        return {"status": "stopping", "id": _active_training_id}
+        stopped_id = _active_training_id
+        _update_training(stopped_id, status="stopped")
+        _active_training_id = None
+        return {"status": "stopped", "id": stopped_id}
 
 @app.post("/api/few-shot/adapt")
 async def adapt_few_shot(req: FewShotRequest, db: Session = Depends(get_db)):
@@ -645,18 +695,36 @@ def few_shot_results(db: Session = Depends(get_db)):
             for r in rows]
 
 @app.post("/api/open-set/predict")
-def open_set_predict():
-    return {"status": "not_calibrated", "decision": "UNKNOWN",
-            "message": "Open-set prediction requires feature embeddings and a calibrated threshold.",
-            "similarity": None, "novelty": None, "threshold": None}
+def open_set_predict(db: Session = Depends(get_db)):
+    threshold = _unknown_confidence_threshold(db)
+    return {
+        "status": "confidence_baseline_active",
+        "decision": "available_in_scanner",
+        "message": "Scanner predictions below the confidence threshold are flagged as potential unknowns.",
+        "threshold": threshold,
+    }
 
 @app.post("/api/open-set/calibrate")
-def calibrate_open_set(threshold: float = 0.5):
-    if not 0 <= threshold <= 1:
-        raise HTTPException(422, "threshold must be between 0 and 1")
-    return {"status": "threshold_set_unvalidated",
-            "threshold": threshold,
-            "warning": "This value has not been selected from calibration data."}
+def calibrate_open_set(threshold: float = DEFAULT_UNKNOWN_CONFIDENCE_THRESHOLD,
+                       db: Session = Depends(get_db)):
+    if not MIN_UNKNOWN_PROPOSAL_CONFIDENCE <= threshold <= 1:
+        raise HTTPException(422, "threshold must be between 0.05 and 1")
+    setting = db.query(SystemConfiguration).filter(
+        SystemConfiguration.key == UNKNOWN_CONFIDENCE_SETTING
+    ).first()
+    if setting:
+        setting.value = str(threshold)
+    else:
+        db.add(SystemConfiguration(key=UNKNOWN_CONFIDENCE_SETTING, value=str(threshold)))
+    db.commit()
+    return {
+        "status": "confidence_baseline_active",
+        "threshold": threshold,
+        "warning": (
+            f"Saved confidence threshold {threshold:.2f}. Lower-confidence detections will be "
+            "flagged as potential unknowns; this is a heuristic, not validated open-set recognition."
+        ),
+    }
 
 @app.post("/api/experiments")
 def create_experiment(req: ExperimentRequest, db: Session = Depends(get_db)):
@@ -699,10 +767,38 @@ def run_experiment(experiment_id: int, db: Session = Depends(get_db)):
 
 @app.get("/api/analytics/metrics")
 def analytics_metrics(db: Session = Depends(get_db)):
+    runs = db.query(TrainingRun).filter(
+        TrainingRun.status.in_(["completed", "stopped"])
+    ).order_by(TrainingRun.created_at.desc()).all()
+    training_run = None
+    training_metrics = validation_metrics({})
+    for run in runs:
+        parsed_metrics = validation_metrics(json.loads(run.metrics_json or "{}"))
+        if any(value is not None for value in parsed_metrics.values()):
+            training_run = run
+            training_metrics = parsed_metrics
+            break
+
+    scan_rows = db.query(Scan.inference_ms).filter(
+        Scan.status == "INFERENCE COMPLETE",
+        Scan.inference_ms.isnot(None),
+    ).order_by(Scan.created_at.desc()).limit(100).all()
+    inference_values = [row[0] for row in scan_rows]
     experiments = db.query(Experiment).all()
-    return {"precision": None, "recall": None, "f1": None, "map50": None,
-            "map50_95": None, "auroc": None, "oscr": None,
-            "inference_ms": None, "experiments": len(experiments)}
+    return {
+        **training_metrics,
+        "auroc": None,
+        "oscr": None,
+        "inference_ms": median_inference_ms(inference_values),
+        "inference_sample_count": len(inference_values),
+        "training_run": ({
+            "id": training_run.id,
+            "architecture": training_run.architecture,
+            "status": training_run.status,
+            "epochs": training_run.epochs,
+        } if training_run else None),
+        "experiments": len(experiments),
+    }
 
 @app.get("/api/analytics/confusion-matrix")
 def confusion_matrix():
